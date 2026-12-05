@@ -1,7 +1,7 @@
 {
   "upload_type": "software",
   "title": "Upload to Zenodo",
-  "publication_date": "2022-06-07",
+  "publication_date": "2026-12-05",
   "creators": [
     {
       "name": "Soundarajan, Sanjay",
@@ -11,7 +11,9 @@
   "description": "A GitHub action to automatically push a release to Zenodo",
   "access_right": "open",
   "license": "Apache-2.0",
-  "keywords": ["GitHub"],
+  "keywords": [
+    "GitHub"
+  ],
   "language": "eng",
-  "version": "2.0.1"
+  "version": "3.0.0"
 }
