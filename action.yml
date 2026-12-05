@@ -4,69 +4,71 @@ description: GitHub action to upload a release to Zenodo with the relevant metad
 
 inputs:
   github_token:
-    description: The GitHub token used to authenticated with GitHub.
+    description: >-
+      The GitHub token used to authenticate with GitHub. Needs `contents: write`
+      to commit the updated metadata files.
     required: false
     default: ${{ github.token }}
 
   zenodo_token:
-    description: The Zenodo token used to authenticated with Zenodo.
+    description: The Zenodo token used to authenticate with Zenodo.
     required: true
   zenodo_deposition_id:
-    description: The Zenodo deposition ID.
-    required: true 
+    description: The ID of the Zenodo deposition to create a new version of.
+    required: true
   zenodo_publish:
-    description: Whether to publish the deposition.
+    description: Whether to publish the new version. If false, it is left as a draft.
     required: false
-    default: "false"
+    default: 'false'
   zenodo_sandbox:
-    description: Whether to upload to Zenodo sandbox or not.
+    description: Whether to upload to the Zenodo sandbox (sandbox.zenodo.org).
     required: false
-    default: "false"
+    default: 'false'
 
   committer_name:
-    description: Username for commits
+    description: Name for the metadata commits. Needs committer_email too.
     required: false
-    default: ""
+    default: ''
   committer_email:
-    description: Email address for commits
+    description: Email address for the metadata commits. Needs committer_name too.
     required: false
-    default: ""
+    default: ''
   commit_message:
-    description: Template for commit messages
+    description: Template for commit messages. `${file_name}` is replaced by the file's name.
     required: false
-    default: "chore: update ${file_name} for Zenodo release"
-  
+    default: 'chore: update ${file_name} for Zenodo release'
+
   update_metadata_files:
-    description: Whether to update the metadata files
+    description: Whether to update the metadata files and commit them to the default branch.
     required: false
-    default: "true"
+    default: 'true'
   codemeta_json:
-    description: The JSON file containing the codemeta metadata
+    description: Whether the repository has a codemeta.json file to update.
     required: false
-    default: "false"
+    default: 'false'
   citation_cff:
-    description: The YAML file containing the citation metadata
+    description: Whether the repository has a CITATION.cff file to update.
     required: false
-    default: "false"
+    default: 'false'
   zenodo_json:
-    description: The JSON file containing the Zenodo metadata
+    description: Whether the repository has a .zenodo.json file to update and use as the Zenodo metadata.
     required: false
-    default: "false"
+    default: 'false'
   docs_compatibility_json:
-    description: The JSON file containing the compatibility documentation
+    description: Whether the repository has a Docusaurus docs.compatibility.json file to update.
     required: false
-    default: "false"
+    default: 'false'
 
 outputs:
-  doi: 
-    description: 'The Zenodo DOI'
-  version: 
-    description: 'The version of the release'
+  doi:
+    description: The Zenodo DOI URL of the new version.
+  version:
+    description: The version of the release, taken from the tag name.
 
 runs:
-  using: 'node16'
-  main: 'dist/index.js'
+  using: node24
+  main: dist/index.js
 
-branding: 
+branding:
   icon: upload-cloud
   color: blue

@@ -13,14 +13,17 @@ Currently, the following files and fields will be updated:
     * `codemeta.json`:
         * `version`: The release version
         * `identifier`: The release identifier (Zenodo version specific doi)
+        * `dateModified`: Today's date
 
     * `CITATION.cff`:
         * `version`: The release version
         * `identifiers`: The release identifier (Zenodo version specific doi).
         This action assumes your old zenodo doi is the first item in the list.
+        * `date-released`: Today's date
 
     * `.zenodo.json`:
         * `version`: The release version
+        * `publication_date`: Today's date
 
     * `docs.compatibility.json`
         * A new entry will be added to this file. This entry is meant for versioned Docusaurus projects
@@ -31,7 +34,7 @@ Currently, the following files and fields will be updated:
 
 A list of all inputs to the action is as follows:
 
-`github_token` - **Required** - The GitHub token used to authenticate with GitHub. If not present, the action will attempt to read the token from the `GITHUB_TOKEN` environment variable.
+`github_token` - **Optional** - The GitHub token used to authenticate with GitHub. Defaults to the workflow's `GITHUB_TOKEN`, which needs `contents: write` permission.
 
 `zenodo_token` - **Required** - The Zenodo token used to authenticate with Zenodo.
 
@@ -41,11 +44,11 @@ A list of all inputs to the action is as follows:
 
 `zenodo_sandbox` - **Optional** - Whether to use the Zenodo sandbox. Defaults to `false`.
 
-`committer_name` - **Optional** - The name of the committer.
+`committer_name` - **Optional** - The name of the committer. Only used if `committer_email` is also set.
 
-`committer_email` - **Optional** - The email of the committer.
+`committer_email` - **Optional** - The email of the committer. Only used if `committer_name` is also set.
 
-`commit_message` - **Optional** - The commit message. Defaults to `chore: update ${file_name} for Zenodo release`. You can use the `${file_name}` variable to refer to the metdata file name in the commit message.
+`commit_message` - **Optional** - The commit message. Defaults to `chore: update ${file_name} for Zenodo release`. You can use the `${file_name}` variable to refer to the metadata file name in the commit message.
 
 `update_metadata_files` - **Optional** - Whether to update the metadata files. Defaults to `true`. This will also push the changes to GitHub.
 
@@ -65,7 +68,8 @@ A list of all inputs to the action is as follows:
 
 ## Example usage
 
-A sample action is shown below.
+The action commits the updated metadata files to your default branch, so the
+job needs `contents: write` permission.
 
 ```yaml
 name: Release on Zenodo
@@ -74,21 +78,18 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: write
+
 jobs:
   upload-to-zenodo:
     runs-on: ubuntu-latest
-    name: A job to update metadata and push a release to Zenodo
+    name: Update metadata and push a release to Zenodo
 
     steps:
-      # This step is not needed at the moment but I might decide to add more steps in the future
-      - name: Set up Node.js
-        uses: actions/setup-node@v3
-        with:
-          node-version: 16
-
       - name: Upload to Zenodo
         id: release
-        uses: megasanjay/upload-to-zenodo@v2.0.1
+        uses: megasanjay/upload-to-zenodo@v3
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           zenodo_token: ${{ secrets.ZENODO_TOKEN }}
@@ -101,18 +102,42 @@ jobs:
           citation_cff: true
           zenodo_json: true
 
-      # Get the doi from the `release` step
-      - name: Get the output doi
-        run: echo "The released doi was ${{ steps.release.outputs.doi }}"
+      # Get the DOI from the `release` step
+      - name: Get the output DOI
+        run: echo "The released DOI was ${{ steps.release.outputs.doi }}"
 ```
+
+If any step fails after the new Zenodo draft is created, the action deletes the
+draft so the next run can start clean.
+
+## Development
+
+The toolchain (Node.js 24 and pnpm) is pinned in `mise.toml`. With
+[mise](https://mise.jdx.dev) installed:
+
+```sh
+mise install
+pnpm install
+
+pnpm format   # Prettier
+pnpm lint     # ESLint
+pnpm test     # node:test unit tests
+pnpm build    # bundle src/ into dist/index.js with Rollup
+```
+
+`dist/index.js` is what the runner executes, so commit it after every change
+to `src/`. CI fails if it is out of date.
+
+To try the action locally against a real repository, create a `.env` file
+(see the top of `scripts/dev.js` for the variables) and run `pnpm dev`. It uses
+the Zenodo sandbox and does not publish unless you override
+`INPUT_ZENODO_SANDBOX` or `INPUT_ZENODO_PUBLISH`.
 
 ## Build and release instructions
 
-To build and release a new version of the action, run the following commands:
-
 ```sh
-npm install
-npm run build
+pnpm install
+pnpm all   # format check, lint, test and build
 
 git commit -a -m "chore: release action v1.2.3"
 git tag -a -m "Action v1.2.3 release" v1.2.3

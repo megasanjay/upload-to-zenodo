@@ -1,333 +1,177 @@
-const core = require('@actions/core');
+/**
+ * Helpers for the Zenodo deposit REST API.
+ * https://developers.zenodo.org/#depositions
+ *
+ * The token is sent in the Authorization header rather than the query
+ * string so it cannot leak into logs or error messages.
+ */
+import * as core from '@actions/core';
+import fs from 'node:fs';
 
-const fs = require('fs');
-const axios = require('axios');
-const mime = require('mime-types');
+import { requestJSON, uploadFile } from './http.js';
 
 /**
- * Create a new version of a deposition in Zenodo
- *
- * @param {Object} context - The context object
- * @param {String} access_token - The access token to use for the zenodo API
- *
- * @returns {String} - The  Zenodo deposition ID and the Zenodo token
+ * @param {string} token - The Zenodo access token
+ * @returns {Record<string, string>}
  */
-const createNewZenodoDepositionVersion = async (context, access_token) => {
-  const deposition_id = context.original_zenodo_deposition_id;
+const zenodoHeaders = (token) => ({ Authorization: `Bearer ${token}` });
 
-  const url = `${context.zenodo_url}/api/deposit/depositions/${deposition_id}/actions/newversion?access_token=${access_token}`;
+/**
+ * @param {object} context - The context object from `createContextObject`
+ * @param {string | number} depositionId - The Zenodo deposition ID
+ * @returns {string} The base URL for the deposition
+ */
+const depositionUrl = (context, depositionId) =>
+  `${context.zenodo_url}/api/deposit/depositions/${depositionId}`;
 
-  try {
-    const response = await axios.post(url);
+/**
+ * Create a new draft version of the deposition given in the action inputs.
+ *
+ * @param {object} context - The context object
+ * @param {string} token - The Zenodo access token
+ * @returns {Promise<string>} The ID of the new draft deposition
+ */
+export const createNewZenodoDepositionVersion = async (context, token) => {
+  const data = await requestJSON(
+    `${depositionUrl(context, context.original_zenodo_deposition_id)}/actions/newversion`,
+    { method: 'POST', headers: zenodoHeaders(token) },
+  );
 
-    if (response.status === 201) {
-      const links = response.data.links;
-      const latest_draft_url = links.latest_draft;
+  // The new draft's ID is the last path segment of `links.latest_draft`.
+  const newDepositionId = data.links.latest_draft.split('/').pop();
 
-      const last_slash = latest_draft_url.lastIndexOf('/');
+  core.info(`Created new Zenodo draft deposition ${newDepositionId}`);
 
-      const new_deposition_id = latest_draft_url.substring(last_slash + 1);
-
-      core.info(`Created new Zenodo deposition ${new_deposition_id}`);
-
-      return new_deposition_id;
-    } else {
-      core.setFailed(
-        `Could not create new Zenodo deposition version. ${response.data}`,
-      );
-      process.exit(1);
-    }
-  } catch (error) {
-    core.setFailed(`Could not create new Zenodo deposition version. ${error}`);
-    process.exit(1);
-  }
+  return newDepositionId;
 };
 
 /**
- * Get a zenodo deposition's data
+ * Get a deposition's data.
  *
- * @param {Object} context - The context object
- * @param {String} deposition_id - The Zenodo deposition ID
- * @param {String} access_token - The access token to use for the zenodo API
- *
- * @returns {Object} - The Zenodo deposition data
+ * @param {object} context - The context object
+ * @param {string} depositionId - The Zenodo deposition ID
+ * @param {string} token - The Zenodo access token
+ * @returns {Promise<object>} The Zenodo deposition
  */
-const getZenodoDeposition = async (context, deposition_id, access_token) => {
-  try {
-    const url = `${context.zenodo_url}/api/deposit/depositions/${deposition_id}?access_token=${access_token}`;
+export const getZenodoDeposition = async (context, depositionId, token) => {
+  const deposition = await requestJSON(depositionUrl(context, depositionId), {
+    headers: zenodoHeaders(token),
+  });
 
-    const response = await axios.get(url);
+  core.info(`Fetched Zenodo deposition ${depositionId}`);
 
-    if (response.status === 200) {
-      core.info(`Got Zenodo deposition ${deposition_id}`);
-
-      return response.data;
-    } else {
-      core.setFailed(`Could not get Zenodo deposition. ${response.data}`);
-      process.exit(1);
-    }
-  } catch (error) {
-    core.setFailed(`Could not get Zenodo deposition. ${error.message}`);
-    process.exit(1);
-  }
+  return deposition;
 };
 
 /**
- * Delete a zenodo deposition.
- * Mainly used to clean up after a failed upload to Zenodo.
+ * Delete an unpublished deposition.
+ * Used to clean up the draft when a later step fails.
  *
- * @param {Object} context
- * @param {String} deposition_id
- * @param {String} access_token
- *
- * @returns {Promise} - A promise that resolves when the deposition is deleted
+ * @param {object} context - The context object
+ * @param {string} depositionId - The Zenodo deposition ID
+ * @param {string} token - The Zenodo access token
+ * @returns {Promise<void>}
  */
-const deleteZenodoDeposition = async (context, deposition_id, access_token) => {
-  try {
-    core.info(`Deleting Zenodo deposition ${deposition_id}`);
-    const url = `${context.zenodo_url}/api/deposit/depositions/${deposition_id}?access_token=${access_token}`;
+export const deleteZenodoDeposition = async (context, depositionId, token) => {
+  core.info(`Deleting Zenodo draft deposition ${depositionId}`);
 
-    const response = await axios.delete(url);
-
-    if (response.status === 204) {
-      return Promise.resolve();
-    } else {
-      core.setFailed(
-        `Could not delete draft Zenodo deposition. ${response.data}`,
-      );
-      process.exit(1);
-    }
-  } catch (error) {
-    core.setFailed(
-      `Could not delete draft Zenodo deposition. ${error.message}`,
-    );
-    process.exit(1);
-  }
+  await requestJSON(depositionUrl(context, depositionId), {
+    method: 'DELETE',
+    headers: zenodoHeaders(token),
+  });
 };
 
 /**
- * Upload a file to a Zenodo deposition
+ * Upload a file to a deposition's bucket.
  *
- * @param {Object} context - The context object
- * @param {String} deposition_id - The Zenodo deposition ID
- * @param {String} access_token - The access token to use for the zenodo API
- * @param {String} bucket_url - The URL of the bucket to upload the file to
- * @param {String} file_name - The name of the file to upload
- * @param {String} file_path - The path to the file to upload
- *
- * @returns {Promise} - A promise that resolves when the file is uploaded
+ * @param {string} token - The Zenodo access token
+ * @param {string} bucketUrl - The deposition's `links.bucket` URL
+ * @param {string} fileName - The name to give the file on Zenodo
+ * @param {string} filePath - The path of the local file to upload
+ * @returns {Promise<void>}
  */
-const uploadFileToZenodo = async (
-  context,
-  deposition_id,
-  access_token,
-  bucket_url,
-  file_name,
-  file_path,
+export const uploadFileToZenodo = async (
+  token,
+  bucketUrl,
+  fileName,
+  filePath,
 ) => {
-  try {
-    // read the contents of the file at file_path into a buffer
-    const file_content = fs.createReadStream(file_path);
+  const url = `${bucketUrl}/${encodeURIComponent(fileName)}`;
 
-    core.info(`File name: ${file_name}`);
-    core.info(`File path: ${file_path}`);
+  core.info(`Uploading ${filePath} to ${url}`);
 
-    const url = `${bucket_url}/${file_name}`;
+  await uploadFile(url, filePath, zenodoHeaders(token));
 
-    let content_length = fs.statSync(file_path).size.toString();
-
-    const headers = {
-      Authorization: `token  ${access_token}`,
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': content_length,
-    };
-
-    const config = {
-      method: 'put',
-      url,
-      headers,
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity,
-      data: file_content,
-    };
-
-    core.info(`Uploading file ${file_name} to ${url}`);
-
-    const response = await axios(config)
-      .then(function (response) {
-        return response.data;
-      })
-      .catch(function (error) {
-        try {
-          core.error(
-            `Error with zenodo upload: ${error.response.data.message}`,
-          );
-        } catch (e) {
-          //do nothing
-        }
-        return 'ERROR';
-      });
-
-    if (response === 'ERROR') {
-      core.setFailed(`Could not upload file to Zenodo.`);
-      throw new Error('');
-    } else {
-      core.info(`Uploaded file ${file_name} to Zenodo`);
-      return Promise.resolve();
-    }
-  } catch (error) {
-    core.setFailed(`Could not upload file to Zenodo. ${error}`);
-    await deleteZenodoDeposition(context, deposition_id, access_token);
-    process.exit(1);
-  }
+  core.info(`Uploaded ${fileName} to Zenodo`);
 };
 
 /**
- * Remove a file from a Zenodo deposition. Used for draft
+ * Remove a file from a draft deposition.
+ * A new version starts with the previous version's files, which are removed
+ * so the draft only contains the files from this release.
  *
- * @param {Object} context - The context object
- * @param {String} deposition_id - The Zenodo deposition ID
- * @param {String} file_id - The Zenodo file ID
- * @param {String} access_token - The access token to use for the zenodo API
- *
- * @returns {Promise} - A promise that resolves when the file is removed
+ * @param {object} context - The context object
+ * @param {string} depositionId - The Zenodo deposition ID
+ * @param {string} fileId - The Zenodo file ID
+ * @param {string} token - The Zenodo access token
+ * @returns {Promise<void>}
  */
-const removeFileFromZenodoDeposition = async (
+export const removeFileFromZenodoDeposition = async (
   context,
-  deposition_id,
-  file_id,
-  access_token,
+  depositionId,
+  fileId,
+  token,
 ) => {
-  try {
-    const url = `${context.zenodo_url}/api/deposit/depositions/${deposition_id}/files/${file_id}?access_token=${access_token}`;
-
-    const response = await axios.delete(url);
-
-    if (response.status === 204) {
-      return Promise.resolve();
-    } else {
-      core.error(
-        `Could not delete file from Zenodo deposition. ${response.data}`,
-      );
-      return;
-    }
-  } catch (error) {
-    await deleteZenodoDeposition(context, deposition_id, access_token);
-    core.setFailed(
-      `Could not delete file from Zenodo deposition. ${error.message}`,
-    );
-    process.exit(1);
-  }
+  await requestJSON(`${depositionUrl(context, depositionId)}/files/${fileId}`, {
+    method: 'DELETE',
+    headers: zenodoHeaders(token),
+  });
 };
 
 /**
- * Add the updated metadata to the deposition
+ * Replace a deposition's metadata with the contents of a `.zenodo.json` file.
  *
- * @param {Object} context - The context object
- * @param {String} deposition_id - The Zenodo deposition ID
- * @param {String} metadata_file_path - The path to the metadata file
- * @param {String} access_token - The access token to use for the zenodo API
- *
- * @returns {Promise} - A promise that resolves when the metadata is added
+ * @param {object} context - The context object
+ * @param {string} depositionId - The Zenodo deposition ID
+ * @param {string} metadataFilePath - The path to the `.zenodo.json` file
+ * @param {string} token - The Zenodo access token
+ * @returns {Promise<void>}
  */
-const updateZenodoMetadata = async (
+export const updateZenodoMetadata = async (
   context,
-  deposition_id,
-  metadata_file_path,
-  access_token,
+  depositionId,
+  metadataFilePath,
+  token,
 ) => {
-  try {
-    const url = `${context.zenodo_url}/api/deposit/depositions/${deposition_id}`;
+  core.info('Updating Zenodo metadata');
 
-    core.info(`Updating Zenodo metadata`);
+  const metadata = JSON.parse(
+    await fs.promises.readFile(metadataFilePath, 'utf8'),
+  );
 
-    let metadata = JSON.parse(fs.readFileSync(metadata_file_path, 'utf8'));
-    metadata = JSON.stringify({ metadata });
+  await requestJSON(depositionUrl(context, depositionId), {
+    method: 'PUT',
+    headers: zenodoHeaders(token),
+    json: { metadata },
+  });
 
-    const headers = {
-      Authorization: `token  ${access_token}`,
-      'Content-Type': 'application/json',
-    };
-
-    const config = {
-      method: 'put',
-      url,
-      headers,
-      data: metadata,
-    };
-
-    const response = await axios(config)
-      .then(function (response) {
-        console.log(response);
-        return response.data;
-      })
-      .catch(function (error) {
-        try {
-          console.log(error.response.data.errors);
-          core.error(
-            `error with zenodo metadata update: ${error.response.data.message}`,
-          );
-        } catch (e) {
-          //do nothing
-        }
-        return 'ERROR';
-      });
-
-    if (response === 'ERROR') {
-      core.setFailed(`Could not update Zenodo metadata.`);
-      throw new Error('');
-    } else {
-      core.info(`Updated Zenodo metadata`);
-      return Promise.resolve();
-    }
-  } catch (error) {
-    await deleteZenodoDeposition(context, deposition_id, access_token);
-    core.setFailed(`Could not update Zenodo metadata. ${error.message}`);
-    process.exit(1);
-  }
+  core.info('Updated Zenodo metadata');
 };
 
 /**
- * Publish a Zenodo deposition
+ * Publish a deposition. This cannot be undone: published files on Zenodo
+ * cannot be changed.
  *
- * @param {Object} context - The context object
- * @param {String} deposition_id - The Zenodo deposition ID
- * @param {String} access_token - The access token to use for the zenodo API
- *
- * @returns {Promise} - A promise that resolves when the deposition is published
+ * @param {object} context - The context object
+ * @param {string} depositionId - The Zenodo deposition ID
+ * @param {string} token - The Zenodo access token
+ * @returns {Promise<void>}
  */
-const publishZenodoDeposition = async (
-  context,
-  deposition_id,
-  access_token,
-) => {
-  try {
-    const url = `${context.zenodo_url}/api/deposit/depositions/${deposition_id}/actions/publish?access_token=${access_token}`;
+export const publishZenodoDeposition = async (context, depositionId, token) => {
+  await requestJSON(`${depositionUrl(context, depositionId)}/actions/publish`, {
+    method: 'POST',
+    headers: zenodoHeaders(token),
+  });
 
-    const response = await axios.post(url);
-
-    if (response.status === 202) {
-      core.info(`Published Zenodo deposition`);
-
-      return Promise.resolve();
-    } else {
-      await deleteZenodoDeposition(context, deposition_id, access_token);
-      core.setFailed(`Could not publish Zenodo deposition. ${response.data}`);
-      process.exit(1);
-    }
-  } catch (error) {
-    await deleteZenodoDeposition(context, deposition_id, access_token);
-    core.setFailed(`Could not publish Zenodo deposition. ${error.message}`);
-    process.exit(1);
-  }
-};
-
-module.exports = {
-  createNewZenodoDepositionVersion,
-  getZenodoDeposition,
-  uploadFileToZenodo,
-  deleteZenodoDeposition,
-  updateZenodoMetadata,
-  publishZenodoDeposition,
-  removeFileFromZenodoDeposition,
+  core.info(`Published Zenodo deposition ${depositionId}`);
 };

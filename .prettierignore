@@ -1,0 +1,6 @@
+dist/
+pnpm-lock.yaml
+# Rewritten by this action on every release.
+CITATION.cff
+codemeta.json
+.zenodo.json

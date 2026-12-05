@@ -1,0 +1,4 @@
+# Toolchain versions used for local development.
+[tools]
+pnpm = "12"
+node = "24"

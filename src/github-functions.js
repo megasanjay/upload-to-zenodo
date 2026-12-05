@@ -1,267 +1,178 @@
-const axios = require('axios');
-const core = require('@actions/core');
-const fs = require('fs');
-const path = require('path');
-const _ = require('lodash');
+/**
+ * Helpers for the GitHub REST API.
+ *
+ * The Contents API is used instead of a git checkout so the action can run
+ * without `actions/checkout` and still commit the updated metadata files.
+ */
+import * as core from '@actions/core';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { HttpError, downloadToFile, requestJSON } from './http.js';
+
+const GITHUB_API_URL = process.env.GITHUB_API_URL || 'https://api.github.com';
 
 /**
- * Downloads the metadata files from the GitHub repository
+ * Build the standard headers for GitHub REST API requests.
  *
- * @param {String} access_token - The GitHub access token
- * @param {String} repo - The GitHub repository
- * @param {String} file_name - The name of the file to download
- * @param {String} file_path - The location for the file to be saved
- *
- * @returns {Promise} - The promise for the download
+ * @param {string} token - The GitHub access token
+ * @returns {Record<string, string>}
  */
-const getFileFromGitHubRepository = async (
-  access_token,
+const githubHeaders = (token) => ({
+  Accept: 'application/vnd.github+json',
+  Authorization: `Bearer ${token}`,
+  'X-GitHub-Api-Version': '2022-11-28',
+});
+
+/**
+ * Build the Contents API URL for a file in a repository.
+ *
+ * @param {string} repo - The repository in `owner/name` form
+ * @param {string} fileName - The path of the file in the repository
+ * @returns {string}
+ */
+const contentsUrl = (repo, fileName) =>
+  `${GITHUB_API_URL}/repos/${repo}/contents/${encodeURI(fileName)}`;
+
+/**
+ * Download a file from the default branch of a GitHub repository.
+ *
+ * @param {string} token - The GitHub access token
+ * @param {string} repo - The repository in `owner/name` form
+ * @param {string} fileName - The path of the file in the repository
+ * @param {string} filePath - Where to save the file locally
+ * @returns {Promise<void>}
+ */
+export const getFileFromGitHubRepository = async (
+  token,
   repo,
-  file_name,
-  file_path,
+  fileName,
+  filePath,
 ) => {
-  try {
-    const url = `https://api.github.com/repos/${repo}/contents/${file_name}`;
+  const url = contentsUrl(repo, fileName);
 
-    const headers = {
-      Accept: 'application/vnd.github.v3+json',
-      Authorization: `Bearer  ${access_token}`,
-    };
+  core.info(`Downloading ${fileName} from ${url}`);
 
-    core.info(`Downloading ${file_name} from ${url}`);
+  const data = await requestJSON(url, { headers: githubHeaders(token) });
 
-    const response = await axios.get(url, { headers });
+  // The Contents API returns the file base64 encoded.
+  await fs.promises.writeFile(filePath, Buffer.from(data.content, 'base64'));
 
-    core.info(`Writing ${file_name} to ${file_path}`);
-
-    const file_content = Buffer.from(
-      response.data.content,
-      'base64',
-    ).toString();
-
-    fs.writeFileSync(file_path, file_content);
-
-    core.info(`Downloaded and wrote to ${file_path}`);
-
-    return Promise.resolve();
-  } catch (error) {
-    Promise.reject(error);
-  }
+  core.info(`Wrote ${fileName} to ${filePath}`);
 };
 
 /**
- * Downloads the release asset from the release
+ * Download a release asset.
  *
- * @param {String} url - The URL of the release asset
- * @param {String} file_name - The name of the file to download
- * @param {String} file_path - The location for the file to be saved
- *
- * @returns {Promise} - The promise for the download
+ * @param {string} url - The asset's `browser_download_url`
+ * @param {string} fileName - The name of the asset (used for logging)
+ * @param {string} filePath - Where to save the file locally
+ * @returns {Promise<void>}
  */
-const getAssetFromGithubRelease = async (url, file_name, file_path) => {
-  try {
-    const writer = fs.createWriteStream(file_path);
+export const getAssetFromGithubRelease = async (url, fileName, filePath) => {
+  core.info(`Downloading ${fileName} from ${url}`);
 
-    const response = await axios({
-      method: 'GET',
-      url,
-      responseType: 'stream',
-    });
+  await downloadToFile(url, filePath);
 
-    core.info(`Writing ${file_name} to ${file_path}`);
-
-    response.data.pipe(writer);
-
-    return new Promise((resolve, reject) => {
-      writer.on('finish', resolve);
-      writer.on('error', reject);
-    });
-  } catch (error) {
-    Promise.reject(error);
-  }
+  core.info(`Wrote ${fileName} to ${filePath}`);
 };
 
 /**
- * Get the SHA of a file in a GitHub repository
+ * Get the blob SHA of a file in a repository.
+ * The SHA is required by the Contents API to overwrite an existing file.
  *
- * @param {String} github_token - The GitHub access token
- * @param {String} repo - The GitHub repository
- * @param {String} file_name - The name of the file to get the SHA of
- *
- * @returns {String} - The SHA of the file
+ * @param {string} token - The GitHub access token
+ * @param {string} repo - The repository in `owner/name` form
+ * @param {string} fileName - The path of the file in the repository
+ * @returns {Promise<string | undefined>} The SHA, or `undefined` if the file does not exist yet
  */
-const getFileSHA = async (github_token, repo, file_name) => {
+const getFileSHA = async (token, repo, fileName) => {
   try {
-    const url = `https://api.github.com/repos/${repo}/contents/${file_name}`;
+    const data = await requestJSON(contentsUrl(repo, fileName), {
+      headers: githubHeaders(token),
+    });
 
-    const headers = {
-      Accept: 'application/vnd.github.v3+json',
-      Authorization: `Bearer  ${github_token}`,
-    };
-
-    let response = await axios.get(url, { headers });
-
-    if (response.status === 200) {
-      if (typeof response.data === 'undefined') {
-        core.setFailed(`The ${file_name} file could not be found.`);
-        process.exit(1);
-      }
-      if (typeof response.data === 'string') {
-        response = JSON.parse(response.data);
-      }
-
-      if ('sha' in response.data) {
-        return response.data.sha;
-      } else {
-        return '';
-      }
+    return data?.sha;
+  } catch (error) {
+    // A missing file is fine: it will be created instead of updated.
+    if (error instanceof HttpError && error.status === 404) {
+      return undefined;
     }
-  } catch (error) {
-    core.setFailed(`Could not get file SHA. ${error.message}`);
-    process.exit(1);
+
+    throw error;
   }
 };
 
 /**
- * Upload a file to the GitHub repository
- * @param {String} github_token - The GitHub access token
- * @param {Object} config - The configuration object
- * @param {String} file_name - The name of the file to upload
- * @param {String} file_path - The path to the file to upload
- * @returns {Promise} - The promise for the upload
+ * Commit a local file to the default branch of the repository.
+ *
+ * @param {string} token - The GitHub access token
+ * @param {object} config - The context object from `createContextObject`
+ * @param {string} fileName - The path of the file in the repository
+ * @param {string} filePath - The path of the local file to upload
+ * @returns {Promise<void>}
  */
-const uploadFileToGitHub = async (
-  github_token,
+export const uploadFileToGitHub = async (token, config, fileName, filePath) => {
+  const content = await fs.promises.readFile(filePath, { encoding: 'base64' });
+
+  const sha = await getFileSHA(token, config.repository, fileName);
+  core.info(`Current SHA for ${fileName}: ${sha ?? '(new file)'}`);
+
+  const payload = {
+    // Support the `${file_name}` placeholder in the commit message template.
+    message: config.commit_message.replaceAll('${file_name}', fileName),
+    content,
+  };
+
+  if (sha) {
+    payload.sha = sha;
+  }
+
+  if (config.custom_committer) {
+    payload.committer = {
+      name: config.committer_name,
+      email: config.committer_email,
+    };
+  }
+
+  await requestJSON(contentsUrl(config.repository, fileName), {
+    method: 'PUT',
+    headers: githubHeaders(token),
+    json: payload,
+  });
+
+  core.info(`Committed ${fileName} to ${config.repository}`);
+};
+
+/**
+ * Download a zipball of the repository's default branch.
+ *
+ * The default branch is used (rather than the release tag) on purpose: it
+ * includes the metadata files this action just committed, so the archive on
+ * Zenodo carries the new version and DOI.
+ *
+ * @param {string} token - The GitHub access token
+ * @param {object} config - The context object from `createContextObject`
+ * @param {string} releaseAssetsFolderPath - The folder to save the zipball to
+ * @returns {Promise<void>}
+ */
+export const getGithubRepoZipball = async (
+  token,
   config,
-  file_name,
-  file_path,
+  releaseAssetsFolderPath,
 ) => {
-  try {
-    let payload;
+  const repoName = config.repository.split('/')[1];
 
-    const file_content = fs.readFileSync(file_path);
+  const zipFileName = `${repoName}-${config.tag_name}.zip`;
+  const zipFilePath = path.join(releaseAssetsFolderPath, zipFileName);
 
-    //encode file content into a base64 string
-    const encoded_file_content = Buffer.from(file_content).toString('base64');
+  const url = `${GITHUB_API_URL}/repos/${config.repository}/zipball/${encodeURIComponent(config.default_branch)}`;
 
-    core.info(`Getting the file SHA for ${file_name}`);
+  core.info(`Downloading ${zipFileName} from ${url}`);
 
-    // get the SHA of the file to be replaced
-    const file_SHA = await getFileSHA(
-      github_token,
-      config.repository,
-      file_name,
-    );
+  // The token makes this work for private repositories too. fetch drops the
+  // Authorization header when GitHub redirects to codeload.github.com.
+  await downloadToFile(url, zipFilePath, githubHeaders(token));
 
-    core.info(`File SHA for ${file_name} is ${file_SHA}`);
-
-    let commit_message = config.commit_message;
-
-    commit_message = _.replace(commit_message, '${file_name}', file_name);
-
-    if (file_SHA === '') {
-      payload = {
-        message: commit_message,
-        content: encoded_file_content,
-      };
-    } else {
-      payload = {
-        message: commit_message,
-        content: encoded_file_content,
-        sha: file_SHA,
-      };
-    }
-
-    if (config.custom_committer) {
-      payload.committer = {
-        name: config.committer_name,
-        email: config.committer_email,
-      };
-    }
-
-    const url = `https://api.github.com/repos/${config.repository}/contents/${file_name}`;
-
-    const headers = {
-        Accept: 'application/vnd.github.v3+json',
-        Authorization: `Bearer  ${github_token}`,
-        'Content-Type': 'application/json',
-      },
-      response = await axios.put(url, payload, { headers });
-
-    if (response.status === 200) {
-      core.info(`Uploaded ${file_name} to ${config.repository}`);
-    } else {
-      core.setFailed(`Could not upload ${file_name} to ${config.repository}`);
-      process.exit(1);
-    }
-  } catch (error) {
-    Promise.reject(error);
-  }
-};
-
-/**
- * Get a zipball of the GitHub repository and save it to the specified location
- * @param {Object} config - The configuration object
- * @param {String} release_assets_folder_path - The path to the folder to save the release assets to
- * @returns {Promise} - The promise for the download
- */
-const getGithubRepoZipball = async (config, release_assets_folder_path) => {
-  const owner = config.repository.split('/')[0];
-  const repo = config.repository.split('/')[1];
-  const default_branch = config.default_branch;
-  const version = config.tag_name;
-
-  const zip_file_name = `${repo}-${version}.zip`;
-  const zip_file_path = path.join(release_assets_folder_path, zip_file_name);
-
-  core.info(`Downloading ${zip_file_name} to ${zip_file_path}`);
-
-  try {
-    const url = `https://api.github.com/repos/${owner}/${repo}/zipball/${default_branch}`;
-
-    // Getting back the data as a stream.
-    // Seems to be working better this way.
-    const response = await axios({
-      method: 'get',
-      url,
-      responseType: 'stream',
-      timeout: 150e3,
-    });
-
-    if (response.status === 200) {
-      const file_content = response.data;
-
-      core.info(`Writing ${zip_file_name} to ${zip_file_path}`);
-
-      await new Promise((resolve, reject) => {
-        const outStream = fs.createWriteStream(zip_file_path);
-
-        file_content.pipe(outStream);
-
-        outStream.on('finish', () => {
-          console.log('The zipball has been written to disk...');
-          resolve();
-        });
-
-        outStream.on('error', (err) => {
-          console.log('Error writing file', err);
-          reject();
-        });
-      });
-
-      core.info(`Downloaded and wrote source code to ${zip_file_path}`);
-
-      return Promise.resolve();
-    }
-  } catch (error) {
-    Promise.reject(error);
-    process.exit(1);
-  }
-};
-
-module.exports = {
-  getFileFromGitHubRepository,
-  getAssetFromGithubRelease,
-  uploadFileToGitHub,
-  getGithubRepoZipball,
+  core.info(`Wrote source code zipball to ${zipFilePath}`);
 };

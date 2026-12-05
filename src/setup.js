@@ -1,259 +1,194 @@
-const core = require('@actions/core');
+/**
+ * Builds the action's configuration and prepares the local working folders.
+ */
+import * as core from '@actions/core';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import semver from 'semver';
 
-const path = require('path');
-const fs = require('fs');
-const semver = require('semver');
-
-const {
-  getFileFromGitHubRepository,
+import {
   getAssetFromGithubRelease,
-} = require('./github-functions');
+  getFileFromGitHubRepository,
+} from './github-functions.js';
+import { getMetadataFileNames } from './metadata.js';
 
 /**
- * Creates the context object needed for the rest of the steps
+ * Turn a release tag into a version string.
  *
- * @param {Object} context - The github context object for the release
- * @param {Boolean} config.update_metadata_files - Whether or not to update the metadata files
- * @param {Boolean} config.codemeta_json - Whether or not to download the codemeta.json file
- * @param {Boolean} config.citation_cff - Whether or not to download the CITATION.cff file
- * @param {Boolean} config.zenodo_json - Whether or not to download the .zenodo.json file
- * @param {String} config.committer_name - The name of a custom committer
- * @param {String} config.committer_email - The email of a custom committer
- * @param {String} config.commit_message - The commit message for the upload
- * @param {String} config.zenodo_deposition_id - The Zenodo deposition ID
- * @param {String} config.zenodo_sandbox - Whether or not to upload to the Zenodo sandbox
+ * `v1.2.3` becomes `1.2.3`. A tag with a version inside it (`release-1.2`)
+ * is coerced to `1.2.0`. A tag with no version is returned unchanged.
  *
- * @returns {Object} - The context object required for the action
+ * @param {string} tagName - The release tag name
+ * @returns {string} The version to write into the metadata files
  */
-const createContextObject = async (
-  context,
-  update_metadata_files,
-  codemeta_json,
-  citation_cff,
-  zenodo_json,
-  docs_compatibility_json,
-  committer_name,
-  committer_email,
-  commit_message,
-  zenodo_deposition_id,
-  zenodo_sandbox,
-) => {
-  const payload = context.payload;
-  let context_object = {};
-
-  if ('repository' in payload) {
-    if ('full_name' in payload.repository) {
-      context_object.repository = payload.repository.full_name;
-    } else {
-      core.setFailed('The payload does not contain a repository full name');
-      process.exit(1);
-    }
-
-    if ('default_branch' in payload.repository) {
-      context_object.default_branch = payload.repository.default_branch;
-    } else {
-      core.setFailed('The payload does not contain a default branch');
-      process.exit(1);
-    }
-  } else {
-    core.setFailed('The payload does not contain a repository object');
-    process.exit(1);
+export const getVersionFromTag = (tagName) => {
+  if (semver.valid(tagName, { loose: true })) {
+    return semver.clean(tagName, { loose: true });
   }
 
-  if ('release' in payload) {
-    if ('assets' in payload.release) {
-      context_object.assets = payload.release.assets;
-    } else {
-      core.setFailed('The payload does not contain release assets');
-      process.exit(1);
-    }
+  const coerced = semver.coerce(tagName);
 
-    if ('tag_name' in payload.release) {
-      let tag_name = payload.release.tag_name;
-      let clean_tag_name;
-
-      if (semver.valid(tag_name)) {
-        clean_tag_name = semver.clean(tag_name, { loose: true });
-      } else {
-        try {
-          clean_tag_name = semver.coerce(tag_name);
-        } catch (error) {
-          core.error(
-            `The tag name ${tag_name} is not a valid semver. Reverting to the original tag name. ${error.message}`,
-          );
-          clean_tag_name = tag_name;
-        }
-      }
-
-      context_object.tag_name = clean_tag_name;
-    } else {
-      core.setFailed('The payload does not contain a tag name');
-      process.exit(1);
-    }
-  } else {
-    core.setFailed('The payload does not contain a release');
-    process.exit(1);
+  if (coerced) {
+    return coerced.version;
   }
 
-  context_object.update_metadata_files = update_metadata_files;
+  core.warning(
+    `The tag name "${tagName}" does not contain a semver version. Using the tag name as the version.`,
+  );
 
-  context_object.codemeta_json = codemeta_json;
-  context_object.citation_cff = citation_cff;
-  context_object.zenodo_json = zenodo_json;
-  context_object.docs_compatibility_json = docs_compatibility_json;
-
-  context_object.custom_committer = false;
-  context_object.committer_name = committer_name;
-  context_object.committer_email = committer_email;
-  context_object.commit_message = commit_message;
-
-  if (committer_name !== '') {
-    context_object.custom_committer = true;
-  }
-
-  if (committer_email !== '') {
-    context_object.custom_committer = true;
-  }
-
-  context_object.original_zenodo_deposition_id = zenodo_deposition_id;
-
-  if (zenodo_sandbox) {
-    context_object.zenodo_url = 'https://sandbox.zenodo.org';
-  } else {
-    context_object.zenodo_url = 'https://zenodo.org';
-  }
-
-  return context_object;
+  return tagName;
 };
 
 /**
- * Creates the subfolders needed for the action
+ * Create the configuration object used by every later step.
  *
- * @returns {Object} {metadataFolderPath, releaseAssetsFolderPath} - The paths to the metadata and release assets folders
+ * @param {object} context - The `github.context` of the release event
+ * @param {object} inputs - The parsed action inputs
+ * @param {boolean} inputs.update_metadata_files - Whether to update and commit the metadata files
+ * @param {boolean} inputs.codemeta_json - Whether the repository has a codemeta.json file
+ * @param {boolean} inputs.citation_cff - Whether the repository has a CITATION.cff file
+ * @param {boolean} inputs.zenodo_json - Whether the repository has a .zenodo.json file
+ * @param {boolean} inputs.docs_compatibility_json - Whether the repository has a docs.compatibility.json file
+ * @param {string} inputs.committer_name - The name of a custom committer
+ * @param {string} inputs.committer_email - The email of a custom committer
+ * @param {string} inputs.commit_message - The commit message template
+ * @param {string} inputs.zenodo_deposition_id - The Zenodo deposition ID
+ * @param {boolean} inputs.zenodo_sandbox - Whether to use the Zenodo sandbox
+ * @returns {object} The configuration object
  */
-const setupFolderEnvironment = async () => {
-  const rootPath = process.cwd();
+export const createContextObject = (context, inputs) => {
+  const { repository, release } = context.payload;
 
-  const metadataFolderPath = path.join(rootPath, 'metadata'); // folder to hold the metadata files needed for the action.
-  const releaseAssetsFolderPath = path.join(rootPath, 'release-assets'); // folder to hold the release assets
-
-  try {
-    if (!fs.existsSync(metadataFolderPath)) {
-      fs.mkdirSync(metadataFolderPath);
-    }
-  } catch (error) {
-    core.setFailed(
-      `The metadata folder could not be created. ${error.message}`,
+  // This action only makes sense for `release` events.
+  if (!repository?.full_name || !repository?.default_branch) {
+    throw new Error(
+      'The event payload does not contain the repository name and default branch.',
     );
-    process.exit(1);
   }
 
-  try {
-    if (!fs.existsSync(releaseAssetsFolderPath)) {
-      fs.mkdirSync(releaseAssetsFolderPath);
-    }
-  } catch (error) {
-    core.setFailed(
-      `The release assets folder could not be created. ${error.message}`,
+  if (!release?.tag_name || !Array.isArray(release.assets)) {
+    throw new Error(
+      'The event payload does not contain a release. Run this action on the `release` event.',
     );
-    process.exit(1);
   }
 
-  const responseObject = {
-    metadataFolderPath,
-    releaseAssetsFolderPath,
+  // The GitHub API needs both a name and an email for a custom committer.
+  const custom_committer = Boolean(
+    inputs.committer_name && inputs.committer_email,
+  );
+
+  if (!custom_committer && (inputs.committer_name || inputs.committer_email)) {
+    core.warning(
+      'Both committer_name and committer_email are needed for a custom committer. Using the default committer.',
+    );
+  }
+
+  return {
+    repository: repository.full_name,
+    default_branch: repository.default_branch,
+    assets: release.assets,
+    tag_name: getVersionFromTag(release.tag_name),
+
+    update_metadata_files: inputs.update_metadata_files,
+    codemeta_json: inputs.codemeta_json,
+    citation_cff: inputs.citation_cff,
+    zenodo_json: inputs.zenodo_json,
+    docs_compatibility_json: inputs.docs_compatibility_json,
+
+    custom_committer,
+    committer_name: inputs.committer_name,
+    committer_email: inputs.committer_email,
+    commit_message: inputs.commit_message,
+
+    original_zenodo_deposition_id: inputs.zenodo_deposition_id,
+    zenodo_url: inputs.zenodo_sandbox
+      ? 'https://sandbox.zenodo.org'
+      : 'https://zenodo.org',
   };
-
-  return responseObject;
 };
 
 /**
- * Download the metadata files from the GitHub repository
- * Currently will download the codemeta.json, CITATION.cff and .zenodo.json files
+ * Create the working folders for the metadata files and release assets.
  *
- * @param {Object} config - The configuration object
- * @param {String} github_token - The GitHub token
- * @param {String} _metadata_folder_path - The path to the metadata folder
+ * They are created under the runner's temp directory so they never mix with
+ * a repository checked out in the workspace.
  *
- * @returns {Promise} - The promise for the download
+ * @returns {Promise<{ metadataFolderPath: string, releaseAssetsFolderPath: string }>}
  */
-const downloadMetadataFiles = async (
+export const setupFolderEnvironment = async () => {
+  const root = await fs.promises.mkdtemp(
+    path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'upload-to-zenodo-'),
+  );
+
+  const metadataFolderPath = path.join(root, 'metadata');
+  const releaseAssetsFolderPath = path.join(root, 'release-assets');
+
+  await fs.promises.mkdir(metadataFolderPath, { recursive: true });
+  await fs.promises.mkdir(releaseAssetsFolderPath, { recursive: true });
+
+  return { metadataFolderPath, releaseAssetsFolderPath };
+};
+
+/**
+ * Download the selected metadata files from the repository.
+ *
+ * @param {object} config - The configuration object
+ * @param {string} token - The GitHub token
+ * @param {string} metadataFolderPath - The folder to save the files to
+ * @returns {Promise<void>}
+ */
+export const downloadMetadataFiles = async (
   config,
-  github_token,
-  metadata_folder_path,
+  token,
+  metadataFolderPath,
 ) => {
-  let required_files = [];
+  const fileNames = getMetadataFileNames(config);
 
-  if (config.codemeta_json) {
-    required_files.push('codemeta.json');
-  }
-
-  if (config.citation_cff) {
-    required_files.push('CITATION.cff');
-  }
-
-  if (config.zenodo_json) {
-    required_files.push('.zenodo.json');
-  }
-
+  // versions.json is read (never written) to fill in docs.compatibility.json.
   if (config.docs_compatibility_json) {
-    required_files.push('docs.compatibility.json');
-    required_files.push('versions.json');
+    fileNames.push('versions.json');
   }
 
-  for (const file of required_files) {
-    const file_path = path.join(metadata_folder_path, file);
-
+  for (const fileName of fileNames) {
     try {
       await getFileFromGitHubRepository(
-        github_token,
+        token,
         config.repository,
-        file,
-        file_path,
+        fileName,
+        path.join(metadataFolderPath, fileName),
       );
     } catch (error) {
-      core.setFailed(
-        `The ${file} file could not be downloaded. ${error.message}`,
-      );
-      process.exit(1);
+      throw new Error(`Could not download ${fileName}. ${error.message}`, {
+        cause: error,
+      });
     }
   }
-
-  return Promise.resolve();
 };
 
 /**
- * Creates the context object and downloads the metadata files from the GitHub repository
+ * Download every asset attached to the release.
  *
- * @param {String} config
- * @param {String} release_assets_folder_path
- *
- * @returns {Promise} - The promise for the download
+ * @param {object} config - The configuration object
+ * @param {string} releaseAssetsFolderPath - The folder to save the assets to
+ * @returns {Promise<void>}
  */
-const downloadReleaseAssets = async (config, release_assets_folder_path) => {
-  const release_assets = config.assets;
-
-  for (const asset of release_assets) {
-    const file_path = path.join(release_assets_folder_path, asset.name);
-
+export const downloadReleaseAssets = async (
+  config,
+  releaseAssetsFolderPath,
+) => {
+  for (const asset of config.assets) {
     try {
-      const url = asset.browser_download_url;
-
-      core.info(`Downloading ${url} to ${file_path}`);
-
-      await getAssetFromGithubRelease(url, asset.name, file_path);
-    } catch (error) {
-      core.setFailed(
-        `The ${asset.name} file could not be downloaded. ${error.message}`,
+      await getAssetFromGithubRelease(
+        asset.browser_download_url,
+        asset.name,
+        path.join(releaseAssetsFolderPath, asset.name),
       );
-      process.exit(1);
+    } catch (error) {
+      throw new Error(
+        `Could not download release asset ${asset.name}. ${error.message}`,
+        { cause: error },
+      );
     }
   }
-};
-
-module.exports = {
-  setupFolderEnvironment,
-  createContextObject,
-  downloadMetadataFiles,
-  downloadReleaseAssets,
 };
